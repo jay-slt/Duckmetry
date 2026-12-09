@@ -40,6 +40,11 @@ public static class TelemetryScanner
             var ldFiles = Directory.GetFiles(destinationFolder, "*.ld", SearchOption.AllDirectories);
             foreach (var f in ldFiles)
             {
+                // Only a structurally plausible .ld counts as "already converted".
+                // A truncated leftover from a failed write (headers incomplete:
+                // file shorter than the first-data pointer its own header
+                // declares) must not grey the session out.
+                if (!IsPlausibleLd(f)) continue;
                 existingLdRelative.Add(RelativeWithoutExtension(destinationFolder, f));
                 existingLdBaseNames.Add(Path.GetFileNameWithoutExtension(f));
             }
@@ -102,6 +107,35 @@ public static class TelemetryScanner
         }
 
         return items;
+    }
+
+    /// <summary>
+    /// Minimal structural check on an existing .ld: at least the fixed 5,000-byte
+    /// header region, and not shorter than the first-data-block offset (0x0C)
+    /// its own header declares, with that offset on a 124-byte channel-header
+    /// boundary. Catches files truncated by a failed/interrupted write without
+    /// needing to parse the channel list. Unreadable files count as plausible
+    /// (locked by i2, say) — existence remains the signal then.
+    /// </summary>
+    private static bool IsPlausibleLd(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Length < 5000) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> buf = stackalloc byte[4];
+            fs.Seek(0x0C, SeekOrigin.Begin);
+            if (fs.Read(buf) != 4) return false;
+            uint firstData = BitConverter.ToUInt32(buf);
+            return firstData >= 5000
+                && (firstData - 5000) % 124 == 0
+                && fi.Length >= firstData;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     /// <summary>The destination-relative path of an .ld file, without its extension.</summary>

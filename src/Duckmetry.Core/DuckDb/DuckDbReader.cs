@@ -1230,6 +1230,20 @@ double sessionStartSeconds = 0.0)
         };
 
         var candidateTables = tables.Where(t => !excludeTables.Contains(t)).ToList();
+
+        // Post-1.0 recordings carry THREE steering tables. Verified on such a
+        // sample: "Steering Pos" is sample-for-sample identical to "Steering Pos
+        // Unfiltered" (100% exact over 52,413 samples), while "Steering Pos
+        // Filtered" is the distinct processed signal. i2 has only two steering
+        // identities (plain = raw/unfiltered, Filtered), so with all three
+        // present the plain table is dropped — emitting it would duplicate the
+        // Unfiltered channel under the Filtered ID. Older recordings have no
+        // Filtered table and keep the plain table as the processed signal.
+        if (candidateTables.Contains("Steering Pos Filtered", StringComparer.OrdinalIgnoreCase) &&
+            candidateTables.Contains("Steering Pos Unfiltered", StringComparer.OrdinalIgnoreCase))
+        {
+            candidateTables.RemoveAll(t => t.Equals("Steering Pos", StringComparison.OrdinalIgnoreCase));
+        }
         int channelId = 0;
 
         for (int tIdx = 0; tIdx < candidateTables.Count; tIdx++)

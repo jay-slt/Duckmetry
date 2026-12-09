@@ -169,9 +169,22 @@ public class TelemetryConverter
                 logger?.Invoke($"[Warning] No channel data found in {baseName}. Writing metadata-only i2 file.");
             }
 
-            // 5. Write i2 .ld binary
+            // 5. Write i2 .ld binary — to a temp file first, moved into place only
+            //    on success. Writing the destination directly left a truncated
+            //    .ld behind when a write threw mid-file, and the scanner treats
+            //    any existing .ld as "already converted", so a failed session
+            //    became greyed-out and unselectable.
             logger?.Invoke($"Writing i2 binary: {Path.GetFileName(targetLdPath)}");
-            LdWriter.WriteFile(targetLdPath, metadata, channels);
+            string tempLdPath = targetLdPath + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                LdWriter.WriteFile(tempLdPath, metadata, channels);
+                File.Move(tempLdPath, targetLdPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempLdPath)) File.Delete(tempLdPath);
+            }
             fileProgress?.Report(90);
 
             // 6. Write i2 .ldx XML

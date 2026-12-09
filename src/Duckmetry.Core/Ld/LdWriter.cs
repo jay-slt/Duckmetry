@@ -242,6 +242,11 @@ public static class LdWriter
         // Resolve each channel's standard ID by its i2 IDENTITY, not its display name:
         // a DuckDB-name build renames 0x20 but must keep the standard ID behind it.
         var channelIds = ChannelIds.Assign(channels.Select(c => c.Identity).ToList());
+        // Quantise ONCE per channel and reuse for the data blocks below. This
+        // loop used to encode every sample twice (once here for raw min/max,
+        // again in the data loop) — the single biggest avoidable cost in the
+        // writer, and exactly what a profiler flagged in review.
+        var quantisations = new Quantisation[channelCount];
         for (int i = 0; i < channelCount; i++)
         {
             var ch = channels[i];
@@ -251,6 +256,7 @@ public static class LdWriter
             uint sampleCount = (uint)ch.Samples.Length;
 
             var q = Quantise(ch);
+            quantisations[i] = q;
 
             byte[] chHeaderBytes = new byte[ChannelHeaderSize];
             using (var chMem = new MemoryStream(chHeaderBytes))
@@ -280,9 +286,14 @@ public static class LdWriter
                 // every channel showed a blank unit and i2 could not interpret the
                 // scale. Confirmed against two genuine i2-written logs, where 0x48
                 // holds 'km/h', '%', 'C', 'mm', 'N', 'm/s', 's', 'rad', 'kPa', 'rpm'.
-                WriteStringAt(chMem, 0x20, ch.StandardName, 32);
-                WriteStringAt(chMem, 0x40, ch.ShortName, 8);
-                WriteStringAt(chMem, 0x48, ch.Units, 12);
+                // Channel name/short/unit are FIXED-width fields (32/8/12 bytes
+                // incl. NUL). A game channel whose name is longer than the field
+                // (the post-1.0 "Steering Shaft Torque Unfiltered", 32 chars) must
+                // not fail the whole conversion: genuine writers fill a fixed
+                // 32s field, so truncate to fit (see WriteTruncatedStringAt).
+                WriteTruncatedStringAt(chMem, 0x20, ch.StandardName, 32);
+                WriteTruncatedStringAt(chMem, 0x40, ch.ShortName, 8);
+                WriteTruncatedStringAt(chMem, 0x48, ch.Units, 12);
                 chMem.Seek(0x54, SeekOrigin.Begin);
 
                 // 0x54: raw_max, 0x58: raw_min.
@@ -301,22 +312,33 @@ public static class LdWriter
         }
 
         // 6. Channel data, quantised to the header's declared integer encoding
-        foreach (var ch in channels)
+        //    (reusing the quantisations computed for the headers above).
+        //    Each block is packed into one byte[] and written in a single call:
+        //    a BinaryWriter.Write per sample was millions of calls per session
+        //    (the profiled hot path). The element width MUST match the header —
+        //    i2 uses 1-byte elements for the flag channels, and writing those as
+        //    int32 made the stream run 3 bytes ahead per sample, displacing
+        //    every later block (the "Ground Speed reads 15,000 km/h" bug).
+        for (int i = 0; i < channels.Count; i++)
         {
-            var q = Quantise(ch);
-            foreach (int v in q.Raw)
+            var q = quantisations[i];
+            if (q.Raw.Length == 0) continue;
+            var block = new byte[q.Raw.Length * q.ElementSize];
+            if (q.ElementSize == 1)
             {
-                // The byte count MUST match the element size declared in the header.
-                // i2 uses a 1-byte element for 19 of our channels (the sector and flap
-                // flags), and writing those as int32 made the stream run 3 bytes ahead per
-                // sample: 3 x 182,897 samples = 548,691 bytes of overrun, which pushed
-                // every later data block out of place. That is what made Ground Speed,
-                // Engine RPM and Throttle Pos decode to garbage - their blocks held
-                // whichever channel's data had been shifted into them.
-                if (q.ElementSize == 1) writer.Write((sbyte)v);
-                else if (q.ElementSize == 2) writer.Write((short)v);
-                else writer.Write(v);
+                for (int s = 0; s < q.Raw.Length; s++) block[s] = unchecked((byte)(sbyte)q.Raw[s]);
             }
+            else if (q.ElementSize == 2)
+            {
+                for (int s = 0; s < q.Raw.Length; s++)
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(block.AsSpan(s * 2), (short)q.Raw[s]);
+            }
+            else
+            {
+                for (int s = 0; s < q.Raw.Length; s++)
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(s * 4), q.Raw[s]);
+            }
+            writer.Write(block);
         }
 
         writer.Flush();
@@ -687,8 +709,14 @@ public static class LdWriter
         float range = max - min;
 
         // Enough decimals to keep the value within a small absolute error, but no
-        // more than int16 can carry after the shift.
-        int decimals = range <= 0.0001f ? 0 : (range < 10f ? 3 : range < 1000f ? 2 : 1);
+        // more than int16 can carry after the shift. A CONSTANT channel (the new
+        // 1 Hz weather channels: Air Density 1.2, Air Specific Heat 1501.5) has
+        // range 0, and at 0 decimals the integer shift field rounds its value
+        // (1.2 -> 1) and the raw carries the fraction away. Constants with a
+        // fractional part therefore keep 3 decimals so (value - shift) survives.
+        int decimals = range <= 0.0001f
+            ? (IsWhole(min) && IsWhole(max) ? 0 : 3)
+            : (range < 10f ? 3 : range < 1000f ? 2 : 1);
         double scale = Math.Pow(10, decimals);
 
         // Choose the smallest signed width that holds the scaled range.
@@ -734,11 +762,18 @@ public static class LdWriter
             shift = (min + max) / 2.0;
         }
 
+        // The header shift field is a SHORT: only whole shifts survive the round
+        // trip. Raw values must therefore be computed against the ROUNDED shift
+        // that will actually be written — using the fractional midpoint here and
+        // rounding only at the header write offset every fallback channel by the
+        // midpoint's fractional part (Air Density 1.2 decoded as 1.0).
+        double shiftWritten = Math.Round(shift);
+
         var raw = new int[ch.Samples.Length];
         for (int i = 0; i < raw.Length; i++)
         {
             // Bring the sample to the same units the header describes, then centre it.
-            double v = (ch.Samples[i] - shift) * scale;
+            double v = (ch.Samples[i] - shiftWritten) * scale;
             double r = Math.Round(v, MidpointRounding.AwayFromZero);
             // Clamp rather than wrap: a wrapped sample would be a wildly wrong value.
             if (dtype == DTypeInt16)
@@ -805,6 +840,28 @@ public static class LdWriter
         string bare = SessionMetadata.StripCarClass(metadata.Vehicle);
         string? carClass = CarClassNormalizer.BannerClass(metadata.RecordedClass, metadata.Vehicle);
         return carClass is null ? bare : $"{bare} ({carClass})";
+    }
+
+    /// <summary>True when a float is (within float noise) a whole number.</summary>
+    private static bool IsWhole(float v) => MathF.Abs(v - MathF.Round(v)) < 0.0001f;
+
+    /// <summary>
+    /// Writes a fixed-width channel field, truncating to fit (leaving the last
+    /// byte for the NUL terminator) instead of throwing. Used only for the
+    /// per-channel name/short-name/unit fields, whose lengths are dictated by the
+    /// game's vocabulary: one over-long NEW channel name must never fail an
+    /// otherwise convertible session. Identity (ID/rate/quantisation lookup)
+    /// always uses the full name — only the written display bytes are cut.
+    /// </summary>
+    private static void WriteTruncatedStringAt(Stream stream, long offset, string? value, int maxBytes)
+    {
+        stream.Seek(offset, SeekOrigin.Begin);
+        if (string.IsNullOrEmpty(value)) return;
+
+        var bytes = Encoding.ASCII.GetBytes(value);
+        int count = Math.Min(bytes.Length, maxBytes - 1);
+        stream.Write(bytes, 0, count);
+        stream.WriteByte(0); // Null terminator
     }
 
     private static void WriteStringAt(Stream stream, long offset, string? value, int maxBytes)

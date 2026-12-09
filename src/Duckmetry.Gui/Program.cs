@@ -42,10 +42,6 @@ internal static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var form = new MainForm();
-            if (AppSettings.Load().AutoStartInAutoMode)
-            {
-                form.EnterAutoMode();
-            }
             Application.Run(form);
             return 0;
         }

@@ -29,6 +29,12 @@ public static class ChannelDictionary
         { "Steering Pos", ("Steering", "Steer", "%", 1.0f, 1) },
         { "Steering Pos Unfiltered", ("Steering Unfiltered", "SteerUn", "%", 1.0f, 1) },
         { "Steering Shaft Torque", ("Steering Shaft Torque", "Str Tq", "N.m", 1.0f, 1) },
+        // Post-1.0 game channels (72-channel recordings). Units are the game's own
+        // channelsList spellings. The 32-char name does not fit the 32-byte .ld
+        // name field (31 + NUL): LdWriter truncates the written field, identity
+        // stays the full name, and ChannelIds gives it a fixed synthetic ID.
+        { "Steering Shaft Torque Unfiltered", ("Steering Shaft Torque Unfiltered", "StrTqUn", "Nm", 1.0f, 1) },
+        { "Steering Pos Filtered", ("Steering Filtered", "SteerF", "%", 1.0f, 1) },
         { "FFB Output", ("FFB Output", "FFBOut", "%", 1.0f, 1) },
         { "Gear", ("Gear", "Gear", "", 1.0f, 0) },
         { "Brake Bias Rear", ("Brake Bias Rear", "BBias R", "%", 1.0f, 1) },
@@ -62,6 +68,16 @@ public static class ChannelDictionary
         { "Regen Rate", ("Regen Rate", "Regen", "kW", 0.001f, 2) },
         { "Wind Speed", ("Wind Speed", "WndSpd", "m/s", 1.0f, 1) },
         { "Wind Heading", ("Wind Heading", "WndHdg", "deg", 1.0f, 1) },
+        // Weather/air channels added by the later game version (1 Hz in
+        // channelsList, units verbatim from there). i2's standard table has no
+        // IDs for the first three — fixed synthetic IDs in ChannelIds.
+        { "Air Density", ("Air Density", "AirDens", "kg/m3", 1.0f, 3) },
+        { "Air Specific Heat", ("Air Specific Heat", "AirSH", "J/(kg*K)", 1.0f, 1) },
+        { "Ambient Pressure", ("Ambient Pressure", "AmbPres", "kPa", 1.0f, 1) },
+        { "Humidity", ("Humidity", "Humid", "%", 1.0f, 1) },
+        // The game's "Rain" (%) is i2's "Raining" (standard ID 7101, quantisation
+        // and rate already transcribed there).
+        { "Rain", ("Raining", "Rain", "%", 1.0f, 1) },
 
         // Aero & Deflections
         { "FrontRideHeight", ("Front Ride Height", "FRideH", "mm", 1000.0f, 1) },
@@ -211,6 +227,43 @@ public static class ChannelDictionary
         if (n.Equals("SurfaceTypes", StringComparison.OrdinalIgnoreCase))
         {
             return new ChannelMeta($"Surface Type {wheelUpper}", $"Surf {wheelUpper}", "", 1.0f, 0);
+        }
+        // Post-1.0 wheel tables. Without these the generic fallback below names
+        // them e.g. "VerticalTyreDeflections FL" (no spaces), which matches no
+        // i2 standard name and silently lands on a synthetic ID.
+        if (n.Equals("Brakes Core Temp", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ChannelMeta($"Brakes Core Temp {wheelUpper}", $"BCrT{wheelUpper}", defaultUnit, 1.0f, 1);
+        }
+        if (n.Equals("Susp Force", StringComparison.OrdinalIgnoreCase))
+        {
+            // channelsList unit "N", values already in newtons (~thousands in the
+            // sample) — no scaling, unlike Susp Pos which arrives in metres.
+            return new ChannelMeta($"Susp Force {wheelUpper}", $"SuspF{wheelUpper}", string.IsNullOrWhiteSpace(defaultUnit) ? "N" : defaultUnit, 1.0f, 1);
+        }
+        if (n.Equals("VerticalTyreDeflections", StringComparison.OrdinalIgnoreCase))
+        {
+            // i2 standard IDs 5228-5231 ("Vertical Tyre Deflection FL"..), values in
+            // metres in the sample (0..0.06) -> millimetres like the other deflections.
+            return new ChannelMeta($"Vertical Tyre Deflection {wheelUpper}", $"Flat {wheelUpper}", "mm", 1000.0f, 1);
+        }
+        if (n.Equals("WheelYLocations", StringComparison.OrdinalIgnoreCase))
+        {
+            // i2 standard IDs 8208-8211 ("Wheel Y Location FL"..), metres -> mm.
+            return new ChannelMeta($"Wheel Y Location {wheelUpper}", $"WYLoc{wheelUpper}", "mm", 1000.0f, 1);
+        }
+        if (n.Equals("TyresSurfaceTempCentre", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ChannelMeta($"Tyre Surface Temp {wheelUpper} Centre", $"TST{wheelUpper} C", "C", 1.0f, 1);
+        }
+        if (n.Equals("TyresSurfaceTempLeft", StringComparison.OrdinalIgnoreCase) ||
+            n.Equals("TyresSurfaceTempRight", StringComparison.OrdinalIgnoreCase))
+        {
+            // Same inner/outer convention as TyresTempLeft/Right below.
+            bool left = n.EndsWith("Left", StringComparison.OrdinalIgnoreCase);
+            string layer = ((wheelUpper == "FL" || wheelUpper == "RL") == left) ? "Outer" : "Inner";
+            string layerShort = layer == "Outer" ? "O" : "I";
+            return new ChannelMeta($"Tyre Surface Temp {wheelUpper} {layer}", $"TST{wheelUpper} {layerShort}", "C", 1.0f, 1);
         }
 
         // Generic fallback for wheel channel.

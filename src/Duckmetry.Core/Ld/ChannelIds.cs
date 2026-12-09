@@ -327,6 +327,38 @@ internal static class ChannelIds
     // Aliasing it made two distinct channels share one ID, which i2 cannot resolve.
     // It falls through to a synthetic ID above the standard range instead.
 
+    /// <summary>
+    /// Fixed synthetic IDs for known channels i2 has no standard ID for (the
+    /// post-1.0 game additions). Above the highest standard ID (8211) so they
+    /// cannot collide with a real i2 channel. Fixed — not encounter-order —
+    /// because <see cref="Assign"/> otherwise renumbers every synthetic channel
+    /// whenever an unknown channel appears earlier in a session.
+    /// </summary>
+    private static readonly Dictionary<string, ushort> FixedSynthetic = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Air Density"] = 8212,
+        ["Air Specific Heat"] = 8213,
+        ["Ambient Pressure"] = 8214,
+        ["Humidity"] = 8215,
+        ["Brakes Core Temp FL"] = 8216,
+        ["Brakes Core Temp FR"] = 8217,
+        ["Brakes Core Temp RL"] = 8218,
+        ["Brakes Core Temp RR"] = 8219,
+        ["Tyre Surface Temp FL Centre"] = 8220,
+        ["Tyre Surface Temp FR Centre"] = 8221,
+        ["Tyre Surface Temp RL Centre"] = 8222,
+        ["Tyre Surface Temp RR Centre"] = 8223,
+        ["Tyre Surface Temp FL Inner"] = 8224,
+        ["Tyre Surface Temp FR Inner"] = 8225,
+        ["Tyre Surface Temp RL Inner"] = 8226,
+        ["Tyre Surface Temp RR Inner"] = 8227,
+        ["Tyre Surface Temp FL Outer"] = 8228,
+        ["Tyre Surface Temp FR Outer"] = 8229,
+        ["Tyre Surface Temp RL Outer"] = 8230,
+        ["Tyre Surface Temp RR Outer"] = 8231,
+        ["Steering Shaft Torque Unfiltered"] = 8232,
+    };
+
     /// <summary>Case- and separator-insensitive form, so "Lap Dist" == "lap dist".</summary>
     private static string Normalise(string name)
     {
@@ -336,6 +368,17 @@ internal static class ChannelIds
         return sb.ToString();
     }
 
+    /// <summary>Normalised standard name -> ID, built once (see Lookup).</summary>
+    private static readonly Dictionary<string, ushort> NormalisedStandard = BuildNormalisedStandard();
+
+    private static Dictionary<string, ushort> BuildNormalisedStandard()
+    {
+        var map = new Dictionary<string, ushort>(StringComparer.Ordinal);
+        foreach (var (name, sid) in Standard)
+            map.TryAdd(Normalise(name), sid);
+        return map;
+    }
+
     /// <summary>
     /// Returns i2's standard ID for a channel name, or 0 when the channel is
     /// not one i2 knows. A name is only reused as-is, so an unrecognised channel
@@ -343,16 +386,17 @@ internal static class ChannelIds
     /// </summary>
     public static ushort? Lookup(string channelName)
     {
+        if (FixedSynthetic.TryGetValue(channelName, out ushort fixedId)) return fixedId;
         if (Standard.TryGetValue(channelName, out ushort id)) return id;
 
         // the game's spelling -> i2's, then a punctuation- and case-insensitive retry
-        // against both spellings.
+        // against both spellings. The normalised index is built once: this lookup runs
+        // per channel per stage (rate, quantisation, ID assignment), and an O(table)
+        // scan with a fresh string build per entry was the hot path in profiling terms.
         foreach (var candidate in Alias(channelName))
         {
             if (Standard.TryGetValue(candidate, out id)) return id;
-            string key = Normalise(candidate);
-            foreach (var (name, sid) in Standard)
-                if (Normalise(name) == key) return sid;
+            if (NormalisedStandard.TryGetValue(Normalise(candidate), out id)) return id;
         }
 
         return null;
@@ -957,9 +1001,11 @@ internal static class ChannelIds
     {
         var ids = new ushort[names.Count];
         var used = new HashSet<ushort>(Standard.Values);
+        used.UnionWith(FixedSynthetic.Values);
         // Above every ID in the table rather than a hand-picked base: i2's real range
-        // reaches 8211, so a constant like 8000 would sit inside it.
-        ushort next = (ushort)(Standard.Values.Max() + 1);
+        // reaches 8211, and the fixed synthetic allocations above it (8212+) are
+        // taken too, so encounter-order IDs for still-unknown channels start after them.
+        ushort next = (ushort)(Math.Max(Standard.Values.Max(), FixedSynthetic.Values.Max()) + 1);
 
         for (int i = 0; i < names.Count; i++)
         {

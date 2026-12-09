@@ -114,6 +114,13 @@ folder> <destination folder>` converts everything without opening the window.
 licensing reasons and its own recorder does not write them to the DuckDB. There is
 nothing in your recording to convert. Add a maths channel in i2 if you need them.
 
+**Newer game recordings (72 channels, Duckmetry 1.1).** Later game builds record more
+channels — weather/air (`Air Density`, `Humidity`, `Rain`, `Ambient Pressure`, …),
+`Brakes Core Temp`, tyre surface temperatures, `VerticalTyreDeflections`,
+`WheelYLocations`, and `Steering Shaft Torque Unfiltered` among them. 1.1 emits all of
+them, with the units the game's own channel list declares, and handles recordings
+whose channels the older build rejected outright. Older recordings convert as before.
+
 ---
 
 ## For developers: building from the repo

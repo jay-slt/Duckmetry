@@ -14,3 +14,6 @@ tools/DuckmetryStageProbe/obj/
 # python bytecode
 __pycache__/
 *.pyc
+
+# local transfer folder (sample recordings are personal, never committed)
+1.1 instructions/

@@ -22,13 +22,13 @@ internal sealed class MainForm : Form
     private readonly CheckBox _duckNames, _svm, _sorted;
     private readonly Button _ratesButton;
     private readonly Button _convertButton, _autoButton, _settingsButton, _rescanButton;
-    private bool _allChecked;
-    private Rectangle _headerCheckRect;
     private readonly ProgressBar _progress;
     private readonly Label _statusLabel;
     private readonly TextBox _log;
     private TrayIcon? _tray;
     private bool _converting;
+    private bool _populating;
+    private bool _autoStartEntered;
 
     private List<ConversionItem> _items = new();
 
@@ -43,7 +43,7 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(820, 560);
 
-        var top = new TableLayoutPanel { Dock = DockStyle.Top, Height = 96, ColumnCount = 3, Padding = new Padding(10, 8, 10, 0) };
+        var top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Padding = new Padding(10, 8, 10, 4) };
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -92,7 +92,6 @@ internal sealed class MainForm : Form
         _list.Columns.Add("Modified", 130);
         _list.Columns.Add("Size", 95);
         Controls.Add(_list);
-        SetupHeaderCheckbox();
 
         var options = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(10, 6, 10, 2), AutoSize = false };
         options.Controls.Add(new Label { Text = "Sample rate:", Anchor = AnchorStyles.Left, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
@@ -169,8 +168,24 @@ internal sealed class MainForm : Form
         // Subscribe AFTER the constructor has finished building and PopulateList has
         // populated the list — otherwise adding checked items mid-construction raises
         // ItemChecked while some fields are still null (crash 2026-10-19, twice).
-        _list.ItemChecked += (_, _) => UpdateRateButton();
+        _list.ItemChecked += (_, _) => { if (!_populating) UpdateRateButton(); };
         FormClosing += OnFormClosing;
+
+        // "Start in auto mode (tray) at launch" must take effect from Shown —
+        // not from Program.Main before Application.Run. Hiding a form that was
+        // never shown is a no-op and Run then displays it anyway, which is
+        // exactly the reported "option does nothing". Shown fires after the
+        // first-run Settings dialog (if any) has closed and _settings is final.
+        Shown += (_, _) =>
+        {
+            if (_autoStartEntered) return;
+            _autoStartEntered = true;
+            if (_settings.AutoStartInAutoMode &&
+                !string.IsNullOrWhiteSpace(_settings.SourceFolder))
+            {
+                EnterAutoMode();
+            }
+        };
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
@@ -214,8 +229,14 @@ internal sealed class MainForm : Form
     /// <summary>Refreshes the sessions list from the scanner.</summary>
     public void PopulateList()
     {
-        _list.BeginUpdate();
-        _list.Items.Clear();
+        // Scan FIRST, into a local. The previous shape cleared the ListView and
+        // then scanned: any throw mid-scan (a file vanishing, a locked folder)
+        // left an EMPTY list under a STALE status line ("N session(s) — M to
+        // convert" from the last good scan) — the reported "list empty but the
+        // program knows files exist" symptom, with Convert still working off
+        // the surviving _items. On failure the previous list and status stay
+        // exactly as they were and the error goes to the log.
+        List<ConversionItem> scanned;
         try
         {
             if (string.IsNullOrWhiteSpace(_settings.SourceFolder) || !Directory.Exists(_settings.SourceFolder))
@@ -223,8 +244,21 @@ internal sealed class MainForm : Form
                 _statusLabel.Text = "No source folder set.";
                 return;
             }
+            scanned = TelemetryScanner.ScanDirectories(_settings.SourceFolder, _settings.DestinationFolder, _settings.OutputLayout);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[Error] Could not scan the telemetry folder: {ex}");
+            _statusLabel.Text = "Scan failed — keeping the previous list. See the log below.";
+            return;
+        }
 
-            _items = TelemetryScanner.ScanDirectories(_settings.SourceFolder, _settings.DestinationFolder, _settings.OutputLayout);
+        _populating = true;
+        _list.BeginUpdate();
+        try
+        {
+            _items = scanned;
+            _list.Items.Clear();
             foreach (var item in _items)
             {
                 var lvi = new ListViewItem("");
@@ -240,14 +274,18 @@ internal sealed class MainForm : Form
                 _list.Items.Add(lvi);
             }
             _statusLabel.Text = $"{_items.Count} session(s) — {_items.Count(i => i.Status == ConversionStatus.Pending)} to convert.";
-            _allChecked = false;
-            _list.Invalidate();
-            UpdateRateButton();
         }
         finally
         {
+            _populating = false;
             _list.EndUpdate();
+            _list.Invalidate();
+            if (_list.Items.Count != _items.Count)
+            {
+                AppendLog($"[Warning] List shows {_list.Items.Count} of {_items.Count} session(s) after refresh.");
+            }
         }
+        UpdateRateButton();
     }
 
     /// <summary>
@@ -280,63 +318,6 @@ internal sealed class MainForm : Form
         {
             // Cosmetic toggle — never take the window down for it.
         }
-    }
-
-    /// <summary>
-    /// Select/deselect all lives on the check column's header (the box at the top of
-    /// the column), not a separate button — that is where people expect it.
-    /// </summary>
-    private void SetupHeaderCheckbox()
-    {
-        _list.OwnerDraw = true;
-        _list.DrawColumnHeader += OnDrawColumnHeader;
-        _list.MouseUp += OnHeaderMouseUp;
-    }
-
-    private void OnDrawColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
-    {
-        if (e.ColumnIndex != 0)
-        {
-            e.DrawDefault = true;
-            return;
-        }
-
-        // The check column's header: just a checkbox, centred in the 34 px column.
-        var box = new Rectangle(
-            e.Bounds.Left + (e.Bounds.Width - 13) / 2,
-            e.Bounds.Top + (e.Bounds.Height - 13) / 2,
-            13, 13);
-        _headerCheckRect = box;
-        CheckBoxRenderer.DrawCheckBox(e.Graphics, box.Location,
-            _allChecked ? CheckBoxState.CheckedNormal : CheckBoxState.UncheckedNormal);
-    }
-
-    private void OnHeaderMouseUp(object? sender, MouseEventArgs e)
-    {
-        if (_headerCheckRect.Contains(e.Location))
-        {
-            ToggleSelectAll();
-        }
-    }
-
-    /// <summary>
-    /// Selects or deselects every convertible session. The header box reflects the
-    /// state; rescan resets it.
-    /// </summary>
-    private void ToggleSelectAll()
-    {
-        if (_list is null || _items is null) return;
-        _allChecked = !_allChecked;
-        int n = Math.Min(_list.Items.Count, _items.Count);
-        for (int i = 0; i < n; i++)
-        {
-            if (_items[i].Status == ConversionStatus.Pending)
-            {
-                _list.Items[i].Checked = _allChecked;
-            }
-        }
-        UpdateRateButton();
-        _list.Invalidate();
     }
 
     private void OpenRateEditor()
@@ -458,7 +439,7 @@ internal sealed class MainForm : Form
     /// <summary>Thread-safe log line (called from the conversion and watcher threads).</summary>
     public void AppendLog(string line)
     {
-        if (IsDisposed) return;
+        if (string.IsNullOrEmpty(line) || IsDisposed) return;
         if (InvokeRequired)
         {
             try
@@ -482,6 +463,7 @@ internal sealed class MainForm : Form
         }
         _tray ??= new TrayIcon(this, _settings);
         _tray.Start();
+        ShowInTaskbar = false;
         Hide();
         AppendLog("Auto mode running in the tray — it watches the game and converts each finished session.");
     }

@@ -209,8 +209,13 @@ public class ConverterTests : IDisposable
         File.WriteAllText(file1, "dummy");
         File.WriteAllText(file2, "dummy");
 
-        // Simulate Session_1 already converted
-        File.WriteAllText(Path.Combine(dstDir, "Session_1.ld"), "dummy_ld");
+        // Simulate Session_1 already converted. The scanner now requires a
+        // structurally plausible .ld (see Test_Scanner_Ignores_Truncated_Ld_Leftover),
+        // so the fixture writes a minimal plausible header: 5,000-byte fixed
+        // region + one 124-byte channel header, first-data pointer at EOF.
+        var plausible = new byte[5124];
+        BitConverter.GetBytes(5124u).CopyTo(plausible, 0x0C);
+        File.WriteAllBytes(Path.Combine(dstDir, "Session_1.ld"), plausible);
 
         var items = TelemetryScanner.ScanDirectories(srcDir, dstDir, readMetadataPreview: false);
         Assert.Equal(2, items.Count);
@@ -225,6 +230,86 @@ public class ConverterTests : IDisposable
         Assert.NotNull(item2);
         Assert.Equal(ConversionStatus.Pending, item2.Status);
         Assert.True(item2.IsSelected);
+    }
+
+    [Fact]
+    public void Test_Scanner_Ignores_Truncated_Ld_Leftover()
+    {
+        // A failed/interrupted write used to leave a truncated .ld at the
+        // destination, and the scanner's existence check then marked the
+        // session "already converted" forever. The header declares a
+        // first-data offset far beyond EOF here — structurally impossible
+        // for a completed write — so the session must stay Pending.
+        var srcDir = Path.Combine(_testDir, "TruncSource");
+        var dstDir = Path.Combine(_testDir, "TruncDest");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(dstDir);
+        File.WriteAllText(Path.Combine(srcDir, "Session_T.duckdb"), "dummy");
+
+        var truncated = new byte[5124];
+        BitConverter.GetBytes(999_999u).CopyTo(truncated, 0x0C);
+        File.WriteAllBytes(Path.Combine(dstDir, "Session_T.ld"), truncated);
+
+        var items = TelemetryScanner.ScanDirectories(srcDir, dstDir, readMetadataPreview: false);
+        var item = items.Find(i => i.FileName == "Session_T.duckdb");
+        Assert.NotNull(item);
+        Assert.Equal(ConversionStatus.Pending, item.Status);
+        Assert.True(item.IsSelected);
+    }
+
+    [Fact]
+    public void Test_Long_Channel_Name_And_Fractional_Constant_RoundTrip()
+    {
+        // Post-1.0 game channels: "Steering Shaft Torque Unfiltered" is 32 chars
+        // and the .ld name field holds 31 + NUL. The writer used to THROW, failing
+        // the whole conversion; it now truncates the written field while the
+        // identity (fixed synthetic ID 8232) stays the full name. "Air Density"
+        // is a fractional constant (1.2): the fallback quantiser must decode it
+        // back to 1.2, not to the rounded integer shift (1.0).
+        var ldPath = Path.Combine(_testDir, "longname.ld");
+        var channels = new List<TelemetryChannel>
+        {
+            new() { StandardName = "Steering Shaft Torque Unfiltered", IdName = "Steering Shaft Torque Unfiltered",
+                    ShortName = "StrTqUn", Units = "Nm", FrequencyHz = 10,
+                    Samples = new float[] { -5f, 0f, 12.5f } },
+            new() { StandardName = "Air Density", IdName = "Air Density",
+                    ShortName = "AirDens", Units = "kg/m3", FrequencyHz = 1,
+                    Samples = new float[] { 1.2f, 1.2f, 1.2f } },
+        };
+        LdWriter.WriteFile(ldPath, new SessionMetadata(), channels);
+
+        var raw = File.ReadAllBytes(ldPath);
+        int firstData = (int)BitConverter.ToUInt32(raw, 0x0C);
+        long declared = 0;
+        var byName = new Dictionary<string, (ushort Id, float First)>();
+        int ptr = (int)BitConverter.ToUInt32(raw, 0x08);
+        var seen = new HashSet<int>();
+        while (ptr > 0 && ptr + 124 <= raw.Length && seen.Add(ptr))
+        {
+            string name = System.Text.Encoding.ASCII.GetString(raw, ptr + 0x20, 32).TrimEnd('\0');
+            ushort id = BitConverter.ToUInt16(raw, ptr + 0x10);
+            uint dataPtr = BitConverter.ToUInt32(raw, ptr + 0x08);
+            uint n = BitConverter.ToUInt32(raw, ptr + 0x0C);
+            ushort width = BitConverter.ToUInt16(raw, ptr + 0x14);
+            short shift = BitConverter.ToInt16(raw, ptr + 0x18);
+            short mul = BitConverter.ToInt16(raw, ptr + 0x1A);
+            short scale = BitConverter.ToInt16(raw, ptr + 0x1C);
+            short dec = BitConverter.ToInt16(raw, ptr + 0x1E);
+            declared += (long)n * width;
+            int r = width == 1 ? (sbyte)raw[dataPtr]
+                  : width == 2 ? BitConverter.ToInt16(raw, (int)dataPtr)
+                  : BitConverter.ToInt32(raw, (int)dataPtr);
+            float decoded = (float)(r * mul / (Math.Pow(10, dec) * (scale == 0 ? 1 : scale)) + shift);
+            byName[name] = (id, decoded);
+            int next = (int)BitConverter.ToUInt32(raw, ptr + 0x04);
+            if (next == 0) break;
+            ptr = next;
+        }
+
+        Assert.Equal(raw.Length, firstData + declared);
+        Assert.Equal((ushort)8232, byName["Steering Shaft Torque Unfiltere"].Id);
+        Assert.Equal(1.2f, byName["Air Density"].First, precision: 3);
+        Assert.Equal((ushort)8212, byName["Air Density"].Id);
     }
 
     [Fact]

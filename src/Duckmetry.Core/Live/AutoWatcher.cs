@@ -59,7 +59,7 @@ public sealed class AutoWatcher : IDisposable
         // DuckDB (flush the WAL, close the file). The settle check below is the real
         // safety net; this pause is the user-requested belt: never start reading the
         // file before the game has had time to finish writing it.
-        _postSignalDelay = postSignalDelay ?? TimeSpan.FromSeconds(3);
+        _postSignalDelay = postSignalDelay ?? TimeSpan.FromSeconds(1);
     }
 
     /// <summary>Human-readable progress/status, fired on the watcher's background thread.</summary>

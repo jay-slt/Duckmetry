@@ -79,6 +79,7 @@ internal sealed class TrayIcon : IDisposable
 
     private void ShowWindow()
     {
+        _form.ShowInTaskbar = true;
         _form.Show();
         _form.WindowState = FormWindowState.Normal;
         _form.Activate();
